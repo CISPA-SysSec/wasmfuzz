@@ -7,6 +7,7 @@ use super::concolic::{
     translate_concolic_push_path_constraint_eq, translate_concolic_push_path_constraint_nz,
 };
 use super::util::{values_to_blockargs, wasm2tys};
+use super::vmcontext::{EXN_MAX_ARGS, VMContext};
 use codegen::ir::SigRef;
 use cranelift::codegen::ir;
 use cranelift::prelude::types::*;
@@ -50,6 +51,9 @@ pub(crate) fn translate_control<'a, 'b, 's>(
         } => {
             let tys = wasm2tys(block_ty.results());
             let block = state.block(state.ip, bcx);
+            if state.try_scopes.last().is_some_and(|(end, _)| *end == state.ip) {
+                state.try_scopes.pop();
+            }
             if state.dead(bcx) {
                 // handle unreachable ends with value-returning blocks:
                 // loop i32
@@ -486,7 +490,230 @@ pub(crate) fn translate_control<'a, 'b, 's>(
             translate_call(function_ty, state, bcx, Callee::Indirect { sigref, callee });
             // TODO: insert edges?
         }
+
+        ControlInstruction::TryTable {
+            ty,
+            end_operator_index,
+            catches,
+        } => {
+            // Same as `Block`, plus a dispatch block that calls in the body
+            // jump to when they return with an exception in flight.
+            let block = state.block(state.ip, bcx);
+            let tys = wasm2tys(ty.params());
+            if !state.dead(bcx) {
+                let mut params = state.popn(&tys, bcx);
+                params_augument_concolic(&mut params, state);
+                bcx.ins().jump(block, &values_to_blockargs(&params));
+                state.mark_dead(bcx);
+            }
+            let dispatch = bcx.create_block();
+            bcx.switch_to_block(dispatch);
+            translate_catch_dispatch(catches, state, bcx);
+
+            let mut block_params = Vec::new();
+            for ty in ty.params() {
+                let param = bcx.append_block_param(block, super::wasm2ty(ty));
+                block_params.push(param);
+            }
+            if state.options.is_concolic() {
+                for (param, ty) in block_params.iter().zip(&tys) {
+                    let param_symex = bcx.append_block_param(block, types::I32);
+                    state.set_concolic(*ty, *param, param_symex, bcx);
+                }
+            }
+            bcx.seal_block(block);
+            bcx.switch_to_block(block);
+            state.push_control_frame();
+            state.pushn(&tys, &block_params);
+            state.try_scopes.push((*end_operator_index, dispatch));
+            let edge = crate::instrumentation::Edge::new(state.fidx, state.ip, state.ip.inc());
+            state.iter_passes(bcx, |pass, ctx| pass.instrument_edge(edge, ctx));
+        }
+
+        ControlInstruction::Throw { tag_id, tag_ty } => {
+            if state.dead(bcx) {
+                return state.adjust_pop_push_fty(tag_ty);
+            }
+            let tys = wasm2tys(tag_ty.params());
+            assert!(tys.len() <= EXN_MAX_ARGS, "tag with too many parameters");
+            let vals = state.popn(&tys, bcx);
+            let vmctx = super::builtins::fetch_vmctx(bcx);
+            for (i, val) in vals.iter().enumerate() {
+                bcx.ins().store(
+                    ir::MemFlagsData::trusted(),
+                    *val,
+                    vmctx,
+                    (std::mem::offset_of!(VMContext, exn_args) + i * 8) as i32,
+                );
+            }
+            // exn_pending and exn_ref (not rethrown from an exnref)
+            const {
+                assert!(
+                    std::mem::offset_of!(VMContext, exn_ref)
+                        == std::mem::offset_of!(VMContext, exn_pending) + 4
+                )
+            };
+            let pending = bcx.ins().iconst(I64, *tag_id as i64 + 1);
+            bcx.ins().store(
+                ir::MemFlagsData::trusted(),
+                pending,
+                vmctx,
+                std::mem::offset_of!(VMContext, exn_pending) as i32,
+            );
+            let site = crate::ir::Location {
+                function: state.fidx,
+                index: state.ip.0,
+            };
+            let site = bcx.ins().iconst(I64, site.as_u64() as i64);
+            bcx.ins().store(
+                ir::MemFlagsData::trusted(),
+                site,
+                vmctx,
+                std::mem::offset_of!(VMContext, exn_site) as i32,
+            );
+            let none = bcx.ins().iconst(I32, 0);
+            bcx.ins().store(
+                ir::MemFlagsData::trusted(),
+                none,
+                vmctx,
+                std::mem::offset_of!(VMContext, exn_unwound_len) as i32,
+            );
+            translate_exn_propagate(state.try_scopes.len(), state, bcx);
+            state.mark_dead(bcx);
+        }
+
+        ControlInstruction::ThrowRef => {
+            if state.dead(bcx) {
+                return state.adjust_pop_push(&[I64], &[]);
+            }
+            let exnref = state.pop1(I64, bcx);
+            let code = state.trap_abort(AbortCode::NullExceptionReference);
+            bcx.ins().trapz(exnref, code);
+            let leaves_frame = state.try_scopes.is_empty() && !state.spec.exnref_escapes();
+            let leaves_frame = bcx.ins().iconst(I32, leaves_frame as i64);
+            state.host_call(
+                bcx,
+                super::builtins::builtin_exn_rethrow as unsafe extern "C" fn(_, _, _),
+                &[exnref, leaves_frame],
+            );
+            translate_exn_propagate(state.try_scopes.len(), state, bcx);
+            state.mark_dead(bcx);
+        }
     }
+}
+
+// Continue unwinding with the exception in flight: to the dispatch block of
+// the innermost of the first `scopes` enclosing try_tables, or else to the
+// caller, which checks `exn_pending` after every call.
+fn translate_exn_propagate(scopes: usize, state: &mut FuncTranslator, bcx: &mut FunctionBuilder) {
+    if scopes > 0 {
+        let (_, dispatch) = state.try_scopes[scopes - 1];
+        bcx.ins().jump(dispatch, &[]);
+        return;
+    }
+    let site = crate::ir::Location {
+        function: state.fidx,
+        index: state.ip.0,
+    };
+    let site = bcx.ins().iconst(I64, site.as_u64() as i64);
+    state.host_call(
+        bcx,
+        super::builtins::builtin_exn_unwind_frame as unsafe extern "C" fn(_, _),
+        &[site],
+    );
+    state.iter_passes(bcx, |pass, ctx| pass.instrument_function_ret(ctx));
+    // the results are never looked at
+    let mut rvals = Vec::new();
+    for ty in wasm2tys(state.fspec().ty.results()) {
+        rvals.push(match ty {
+            F32 => bcx.ins().f32const(0.0),
+            F64 => bcx.ins().f64const(0.0),
+            ty => bcx.ins().iconst(ty, 0),
+        });
+    }
+    if state.options.is_concolic() {
+        for _ in 0..rvals.len() {
+            rvals.push(bcx.ins().iconst(I32, 0));
+        }
+    }
+    state.fuel_flush(bcx);
+    bcx.ins().return_(&rvals);
+}
+
+// Fills the current block with the catch clauses of a `try_table`: the first
+// clause matching the tag of the exception in flight takes it and branches to
+// its label with the payload, otherwise the exception propagates outwards.
+fn translate_catch_dispatch(
+    catches: &[crate::ir::operators::CatchClause],
+    state: &mut FuncTranslator,
+    bcx: &mut FunctionBuilder,
+) {
+    let outer_scopes = state.try_scopes.len();
+    let vmctx = super::builtins::fetch_vmctx(bcx);
+    let pending = bcx.ins().load(
+        I32,
+        ir::MemFlagsData::trusted(),
+        vmctx,
+        std::mem::offset_of!(VMContext, exn_pending) as i32,
+    );
+    for catch in catches {
+        let next = if let Some(tag) = catch.tag_id {
+            let matches = bcx.ins().icmp_imm_u(IntCC::Equal, pending, tag as i64 + 1);
+            let take = bcx.create_block();
+            let next = bcx.create_block();
+            bcx.ins().brif(matches, take, &[], next, &[]);
+            bcx.seal_block(take);
+            bcx.seal_block(next);
+            bcx.switch_to_block(take);
+            Some(next)
+        } else {
+            None
+        };
+
+        let mut tys = wasm2tys(&catch.payload);
+        let mut vals = Vec::new();
+        for (i, ty) in tys.iter().enumerate() {
+            vals.push(bcx.ins().load(
+                *ty,
+                ir::MemFlagsData::trusted(),
+                vmctx,
+                (std::mem::offset_of!(VMContext, exn_args) + i * 8) as i32,
+            ));
+        }
+        if catch.with_ref {
+            let [exnref] = state.host_call(
+                bcx,
+                super::builtins::builtin_exn_capture as unsafe extern "C" fn(_) -> u64,
+                &[],
+            );
+            tys.push(I64);
+            vals.push(exnref);
+        }
+        let none = bcx.ins().iconst(I32, 0);
+        bcx.ins().store(
+            ir::MemFlagsData::trusted(),
+            none,
+            vmctx,
+            std::mem::offset_of!(VMContext, exn_pending) as i32,
+        );
+        for (val, ty) in vals.iter().zip(&tys) {
+            state.set_concolic_concrete(*ty, *val, bcx);
+        }
+        params_augument_concolic(&mut vals, state);
+        let edge = crate::instrumentation::Edge::new(state.fidx, state.ip, catch.cfg_target);
+        state.iter_passes(bcx, |pass, ctx| pass.instrument_edge(edge, ctx));
+        if !state.dead(bcx) {
+            let target = state.block(catch.block_target, bcx);
+            bcx.ins().jump(target, &values_to_blockargs(&vals));
+        }
+
+        match next {
+            Some(next) => bcx.switch_to_block(next),
+            // nothing gets past a catch_all
+            None => return,
+        }
+    }
+    translate_exn_propagate(outer_scopes, state, bcx);
 }
 
 enum Callee {
@@ -531,6 +758,26 @@ fn translate_call(
         Callee::Indirect { sigref, callee } => bcx.ins().call_indirect(sigref, callee, &params),
     };
     state.fuel_reload(bcx);
+
+    if state.spec.uses_exceptions() {
+        // The callee returns normally with an exception in flight.
+        let vmctx = super::builtins::fetch_vmctx(bcx);
+        let pending = bcx.ins().load(
+            I32,
+            ir::MemFlagsData::trusted(),
+            vmctx,
+            std::mem::offset_of!(VMContext, exn_pending) as i32,
+        );
+        let unwind = bcx.create_block();
+        let cont = bcx.create_block();
+        bcx.set_cold_block(unwind);
+        bcx.ins().brif(pending, unwind, &[], cont, &[]);
+        bcx.seal_block(unwind);
+        bcx.seal_block(cont);
+        bcx.switch_to_block(unwind);
+        translate_exn_propagate(state.try_scopes.len(), state, bcx);
+        bcx.switch_to_block(cont);
+    }
 
     let mut inst_results = bcx.inst_results(call).to_vec();
 

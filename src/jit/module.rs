@@ -62,6 +62,7 @@ impl TrapKind {
             Self::Abort(AbortCode::StackOverflow) => "abort/stack-overflow".red(),
             Self::Abort(AbortCode::IntegerDivisionByZero) => "abort/div-zero".red(),
             Self::Abort(AbortCode::IndirectCallTypeMismatch) => "abort/call-indirect-sig".red(),
+            Self::Abort(AbortCode::UncaughtException) => "abort/uncaught-exception".red(),
             Self::Abort(_) => "abort/unk".red(),
             Self::SwarmShortCircuit(_) => "swarm-short-circuit".green(),
             Self::OutOfFuel(_) => "out-of-fuel".cyan(),
@@ -628,6 +629,18 @@ impl<'s> ModuleTranslator<'s> {
 
         let call_inst = bcx.ins().call(subfunc_ref, &params);
         let mut rvals = bcx.inst_results(call_inst).to_vec();
+        if spec.uses_exceptions() {
+            // nothing above the export can catch: native would std::terminate
+            let vmctx = super::builtins::fetch_vmctx(&mut bcx);
+            let pending = bcx.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                vmctx,
+                std::mem::offset_of!(VMContext, exn_pending) as i32,
+            );
+            let code = tramp_functrans.trap_abort(AbortCode::UncaughtException);
+            bcx.ins().trapnz(pending, code);
+        }
         if options.is_concolic() {
             rvals.truncate(func.ty.results().len());
         }

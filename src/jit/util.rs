@@ -9,6 +9,8 @@ pub(crate) fn wasm2ty(ty: &ValType) -> ir::Type {
         ValType::I64 => ir::types::I64,
         ValType::F32 => ir::types::F32,
         ValType::F64 => ir::types::F64,
+        // exnref: handle into `VMContext::exn_store` (index + 1, 0 is null)
+        ValType::Ref(ty) if crate::ir::is_exn_ref(ty) => ir::types::I64,
         _ => unimplemented!(),
     }
 }

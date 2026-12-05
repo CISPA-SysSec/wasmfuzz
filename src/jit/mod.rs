@@ -978,6 +978,11 @@ impl JitStage {
     fn reset_feedback(&mut self) {
         self.instance.as_mut().unwrap().vmctx.feedback.reset()
     }
+
+    // After a run that died with an uncaught exception: its backtrace.
+    fn exn_backtrace(&self) -> Option<Vec<crate::ir::Location>> {
+        self.instance.as_ref()?.vmctx.exn_backtrace()
+    }
 }
 
 pub(crate) struct JitFuzzingSessionBuilder {
@@ -1167,6 +1172,29 @@ impl JitFuzzingSession {
         );
     }
 
+    /// Backtrace of the throw if the last run of that kind died with an
+    /// uncaught exception. The trap itself fires at the export, after the
+    /// stack has unwound.
+    pub(crate) fn describe_uncaught_exception(
+        &self,
+        trap: &TrapKind,
+        kind: CompilationKind,
+    ) -> Option<String> {
+        if *trap != TrapKind::Abort(crate::AbortCode::UncaughtException) {
+            return None;
+        }
+        let stage = match kind {
+            CompilationKind::Reusable => &self.reusable_stage,
+            _ => &self.tracing_stage,
+        };
+        let trace = stage.exn_backtrace()?;
+        let trace = trace.into_iter().map(|loc| self.spec.format_location(loc));
+        Some(format!(
+            "uncaught exception thrown at {}",
+            trace.collect::<Vec<_>>().join(" < ")
+        ))
+    }
+
     // TODO(refactor)
     pub(crate) fn tracing_context(&self) -> &FeedbackContext {
         self.tracing_stage.feedback()
@@ -1231,6 +1259,10 @@ impl JitFuzzingSession {
                 res.trap_kind.as_ref().unwrap().display(&self.spec),
                 dir.display()
             );
+            if let Some(site) = self
+                .describe_uncaught_exception(res.trap_kind.as_ref().unwrap(), CompilationKind::Reusable) {
+                println!("[!!] {site}");
+            }
             write_flight_recorder(
                 &dir,
                 inp,

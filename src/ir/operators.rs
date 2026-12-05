@@ -261,6 +261,30 @@ pub(crate) enum ControlInstruction {
         table_index: u32,
         function_ty: FuncType,
     },
+    // Exception handling (exnref proposal). `try_table` is a block whose
+    // catch clauses branch to enclosing labels, see `jit::control`.
+    TryTable {
+        ty: FuncType,
+        end_operator_index: InsnIdx,
+        catches: Vec<CatchClause>,
+    },
+    Throw {
+        tag_id: u32,
+        tag_ty: FuncType,
+    },
+    ThrowRef,
+}
+
+#[derive(Debug)]
+pub(crate) struct CatchClause {
+    // `TagSpec::id` of the tag, None: catch_all
+    pub tag_id: Option<u32>,
+    // catch_ref / catch_all_ref: the label additionally receives the exnref
+    pub with_ref: bool,
+    // payload types of the tag (empty for catch_all)
+    pub payload: Vec<wasmparser::ValType>,
+    pub cfg_target: InsnIdx,
+    pub block_target: InsnIdx,
 }
 
 #[derive(Debug)]

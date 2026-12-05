@@ -15,6 +15,19 @@ pub(crate) enum Value {
     F64(f64),
 }
 
+/// exnref and its subtypes. These are the only reference types that values
+/// (locals, operands, block parameters) can have.
+pub(crate) fn is_exn_ref(ty: &wasmparser::RefType) -> bool {
+    use wasmparser::{AbstractHeapType, HeapType};
+    matches!(
+        ty.heap_type(),
+        HeapType::Abstract {
+            shared: false,
+            ty: AbstractHeapType::Exn | AbstractHeapType::NoExn
+        }
+    )
+}
+
 impl Value {
     pub(crate) fn default_for_ty(ty: &ValType) -> Self {
         match ty {
@@ -22,6 +35,8 @@ impl Value {
             ValType::I64 => Self::I64(0),
             ValType::F32 => Self::F32(0.),
             ValType::F64 => Self::F64(0.),
+            // exnref locals are exception-store handles; 0 is the null reference
+            ValType::Ref(ty) if is_exn_ref(ty) => Self::I64(0),
             _ => unreachable!(),
         }
     }

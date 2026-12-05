@@ -60,6 +60,9 @@ pub(crate) struct FuncTranslator<'a, 's> {
     pub blocks: HashMap<InsnIdx, ir::Block>,
     // stack entries an `if` started with, for re-use in its `else` arm
     pub if_params: HashMap<InsnIdx, Vec<StackEntry>>,
+    // Enclosing `try_table`s, innermost last: (index of the matching `end`,
+    // block that dispatches an exception in flight to the catch clauses).
+    pub try_scopes: Vec<(InsnIdx, ir::Block)>,
     pub dead_bbs: HashSet<ir::Block>,
     pub concolic_vals: HashMap<Value, Value>,
     pub func_refs: HashMap<FuncId, FuncRef>,
@@ -105,6 +108,7 @@ impl<'a, 's> FuncTranslator<'a, 's> {
             stack_control_depths: vec![0],
             blocks: HashMap::default(),
             if_params: HashMap::default(),
+            try_scopes: Vec::new(),
             dead_bbs: HashSet::default(),
             concolic_vals: HashMap::default(),
             func_refs,

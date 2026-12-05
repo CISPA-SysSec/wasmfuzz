@@ -52,6 +52,10 @@ pub(crate) enum AbortCode {
     // call_indirect through an empty/ref.null slot or a signature mismatch
     IndirectCallTypeMismatch,
     Unimplemented,
+    // A wasm exception left the exported function (native: std::terminate)
+    UncaughtException,
+    // throw_ref on a null exnref
+    NullExceptionReference,
     // Cranelift traps
     StackOverflow,
     HeapOutOfBounds,

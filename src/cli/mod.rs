@@ -262,7 +262,9 @@ fn parse_program(path: &Path) -> Arc<ModuleSpec> {
         | WasmFeatures::BULK_MEMORY
         | WasmFeatures::FLOATS
         | WasmFeatures::MUTABLE_GLOBAL
-        | WasmFeatures::REFERENCE_TYPES;
+        | WasmFeatures::REFERENCE_TYPES
+        // try_table/exnref only; legacy try/catch modules need converting
+        | WasmFeatures::EXCEPTIONS;
     wasmparser::Validator::new_with_features(features)
         .validate_all(&module_binary)
         .expect("wasm file is using unsupported feature proposals");
@@ -334,6 +336,9 @@ pub(crate) fn run_input_batch(
 
         if let Some(trap_kind) = res {
             if trap_kind.is_crash() {
+                if let Some(site) = sess.describe_uncaught_exception(&trap_kind, crate::jit::CompilationKind::Tracing) {
+                    writeln!(out, "{site} (testcase {input:?})").unwrap();
+                }
                 writeln!(
                     out,
                     "execution trapped with {trap_kind:?} which indicates that the target crashed (testcase {input:?})"

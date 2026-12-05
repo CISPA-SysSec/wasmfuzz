@@ -22,6 +22,73 @@ thread_local! {
     pub(crate) static BULK_FUEL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+// 1M captured exceptions, 48 MB.
+const EXN_STORE_LIMIT: usize = 1 << 20;
+
+/// catch_ref / catch_all_ref: move the exception in flight into the store and
+/// return its exnref.
+pub(crate) unsafe extern "C" fn builtin_exn_capture(vmctx: *mut VMContext) -> u64 {
+    unsafe {
+        let vmctx = &mut *vmctx;
+        debug_assert!(vmctx.exn_pending != 0);
+        if vmctx.exn_ref != 0 {
+            // rethrown from an exnref that is still in the store
+            return vmctx.exn_ref as u64;
+        }
+        // Exceptions that are captured and then dropped are only freed when
+        // an older one is rethrown, or between runs. A run that keeps piling
+        // them up is stopped like one that keeps growing its memory.
+        if vmctx.exn_store.len() >= EXN_STORE_LIMIT {
+            raise_trap(TrapReason::OutOfMemory);
+        }
+        vmctx.exn_store.push(super::vmcontext::CapturedException {
+            tag: vmctx.exn_pending,
+            site: vmctx.exn_site,
+            args: vmctx.exn_args,
+        });
+        vmctx.exn_store.len() as u64
+    }
+}
+
+/// The exception in flight leaves a frame (at the call or throw at `site`).
+pub(crate) unsafe extern "C" fn builtin_exn_unwind_frame(site: u64, vmctx: *mut VMContext) {
+    unsafe {
+        let vmctx = &mut *vmctx;
+        if let Some(slot) = vmctx.exn_unwound.get_mut(vmctx.exn_unwound_len as usize) {
+            *slot = site;
+            vmctx.exn_unwound_len += 1;
+        }
+    }
+}
+
+/// throw_ref: put a captured exception back in flight. The caller has already
+/// rejected the null reference.
+///
+/// `leaves_frame` is set if the exception unwinds the throwing frame and no
+/// exnref can outlive the frame that captured it. This exnref and all younger
+/// ones were captured by this frame or by frames that are already gone, so
+/// they are freed.
+pub(crate) unsafe extern "C" fn builtin_exn_rethrow(
+    exnref: u64,
+    leaves_frame: u32,
+    vmctx: *mut VMContext,
+) {
+    unsafe {
+        let vmctx = &mut *vmctx;
+        let idx = exnref as usize - 1;
+        let exn = vmctx.exn_store[idx];
+        vmctx.exn_pending = exn.tag;
+        vmctx.exn_site = exn.site;
+        vmctx.exn_args = exn.args;
+        if leaves_frame != 0 {
+            vmctx.exn_store.truncate(idx);
+            vmctx.exn_ref = 0;
+        } else {
+            vmctx.exn_ref = exnref as u32;
+        }
+    }
+}
+
 pub(crate) unsafe extern "C" fn builtin_memory_size(vmctx: *mut VMContext) -> u32 {
     unsafe { (*vmctx).heap_pages }
 }

@@ -30,6 +30,8 @@ pub(crate) struct FuncCFG {
     #[expect(unused)]
     pub loop_ends: HashMap<InsnIdx, InsnIdx>,
     pub br_table_insns: HashMap<InsnIdx, Vec<StackEntry>>,
+    // label of each catch clause of a `try_table`, in clause order
+    pub try_table_labels: HashMap<InsnIdx, Vec<StackEntry>>,
     pub source_tys: HashMap<InsnIdx, BlockType>,
     pub end_tys: HashMap<InsnIdx, BlockType>,
     pub block_starts: HashSet<InsnIdx>,
@@ -66,6 +68,7 @@ impl FuncCFG {
         let mut block_ends = HashMap::default();
         let mut loop_ends = HashMap::default();
         let mut br_table_insns = HashMap::default();
+        let mut try_table_labels = HashMap::default();
         let mut source_tys = HashMap::default();
         let mut end_tys = HashMap::default();
         let mut block_starts = HashSet::default();
@@ -90,6 +93,26 @@ impl FuncCFG {
                 Operator::Block { blockty } => {
                     cfg_stack.push(StackEntry::Block(ip));
                     source_tys.insert(ip, blockty);
+                    block_starts.insert(ip);
+                }
+                Operator::TryTable { try_table } => {
+                    // catch labels are resolved outside of the try_table itself
+                    let labels = try_table
+                        .catches
+                        .iter()
+                        .map(|c| {
+                            let depth = match *c {
+                                wasmparser::Catch::One { label, .. }
+                                | wasmparser::Catch::OneRef { label, .. }
+                                | wasmparser::Catch::All { label }
+                                | wasmparser::Catch::AllRef { label } => label,
+                            };
+                            cfg_stack[cfg_stack.len() - 1 - depth as usize].clone()
+                        })
+                        .collect::<Vec<_>>();
+                    try_table_labels.insert(ip, labels);
+                    cfg_stack.push(StackEntry::Block(ip));
+                    source_tys.insert(ip, try_table.ty);
                     block_starts.insert(ip);
                 }
                 Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
@@ -181,7 +204,15 @@ impl FuncCFG {
                 Operator::If { .. } | Operator::BrIf { .. } | Operator::Else => {
                     bb_starts.insert(InsnIdx(ip as u32 + 1));
                 }
-                Operator::End | Operator::Return if ip != end_idx.i() => {
+                Operator::TryTable { .. } => {
+                    // the try_table is a block of its own: it has one edge per
+                    // catch clause plus the edge into its body
+                    bb_starts.insert(InsnIdx(ip as u32));
+                    bb_starts.insert(InsnIdx(ip as u32 + 1));
+                }
+                Operator::End | Operator::Return | Operator::Throw { .. } | Operator::ThrowRef
+                    if ip != end_idx.i() =>
+                {
                     bb_starts.insert(InsnIdx(ip as u32 + 1));
                 }
                 _ => {}
@@ -265,6 +296,19 @@ impl FuncCFG {
                     table_index,
                 } => {
                     insn_indirect_call_tables.push((idx, table_index));
+                }
+                Operator::TryTable { .. } => {
+                    for e in &try_table_labels[&idx] {
+                        let target = match *e {
+                            StackEntry::Block(idx) => block_ends[&idx].inc(),
+                            StackEntry::Loop(idx) => idx,
+                            _ => unreachable!(),
+                        };
+                        insn_edges.push((idx, target));
+                    }
+                }
+                Operator::Throw { .. } | Operator::ThrowRef => {
+                    prev_idx = None;
                 }
                 Operator::Return => {
                     insn_returns.push(idx);
@@ -379,6 +423,7 @@ impl FuncCFG {
             block_ends,
             loop_ends,
             br_table_insns,
+            try_table_labels,
             source_tys,
             end_tys,
             block_starts,

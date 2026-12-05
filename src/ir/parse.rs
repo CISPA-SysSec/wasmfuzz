@@ -48,6 +48,14 @@ impl ModuleId {
     }
 }
 
+pub(crate) struct TagSpec {
+    // signature (parameters) of the tag
+    pub ty_idx: u32,
+    // Tags are told apart by this at runtime: the index of the tag, or of the
+    // first import of the same tag.
+    pub id: u32,
+}
+
 pub(crate) struct ModuleSpec {
     pub id: ModuleId,
     pub filename: String,
@@ -62,6 +70,8 @@ pub(crate) struct ModuleSpec {
     // active element segments: (table_index, offset, func_indices)
     pub func_table_inits: Vec<(u32, usize, Vec<u32>)>,
     pub globals: Vec<Value>,
+    // exception tags
+    pub tags: Vec<TagSpec>,
     pub initial_mem_pages: usize,
     // module-declared memory max in pages; memory.grow past this returns -1
     pub initial_mem_pages_max: Option<u32>,
@@ -108,6 +118,43 @@ impl ModuleSpec {
             })
     }
 
+    // Imported tags come first in the index space. Modules are never linked
+    // against each other, so an imported tag is just one more distinct tag,
+    // unless the same tag is imported twice.
+    fn parse_tags(module_binary: &[u8]) -> Result<Vec<TagSpec>, BinaryReaderError> {
+        let mut imported: HashMap<(&str, &str), u32> = HashMap::default();
+        Parser::new(0)
+            .parse_all(module_binary)
+            .try_fold(Vec::new(), |mut acc, el| {
+                match el? {
+                    Payload::ImportSection(imports) => {
+                        for import in imports.into_imports() {
+                            let import = import?;
+                            if let wasmparser::TypeRef::Tag(tag) = import.ty {
+                                let id = *imported
+                                    .entry((import.module, import.name))
+                                    .or_insert(acc.len() as u32);
+                                acc.push(TagSpec {
+                                    ty_idx: tag.func_type_idx,
+                                    id,
+                                });
+                            }
+                        }
+                    }
+                    Payload::TagSection(tags) => {
+                        for tag in tags {
+                            acc.push(TagSpec {
+                                ty_idx: tag?.func_type_idx,
+                                id: acc.len() as u32,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(acc)
+            })
+    }
+
     fn parse_func_names(module_binary: &[u8]) -> Result<HashMap<u32, String>, BinaryReaderError> {
         Parser::new(0)
             .parse_all(module_binary)
@@ -138,8 +185,9 @@ impl ModuleSpec {
                 if let Payload::ImportSection(imports) = el? {
                     for import in imports.into_imports() {
                         let import = import?;
-                        let name = format!("{}::{}", import.module, import.name);
-                        acc.push(name);
+                        if matches!(import.ty, wasmparser::TypeRef::Func(_)) {
+                            acc.push(format!("{}::{}", import.module, import.name));
+                        }
                     }
                 }
                 Ok(acc)
@@ -153,10 +201,11 @@ impl ModuleSpec {
                 if let Payload::ImportSection(imports) = el? {
                     for import in imports.into_imports() {
                         let import = import?;
-                        if let wasmparser::TypeRef::Func(tyidx) = import.ty {
-                            acc.push(tyidx);
-                        } else {
-                            unimplemented!()
+                        match import.ty {
+                            wasmparser::TypeRef::Func(tyidx) => acc.push(tyidx),
+                            // see parse_tags
+                            wasmparser::TypeRef::Tag(_) => {}
+                            _ => unimplemented!(),
                         }
                     }
                 }
@@ -220,6 +269,7 @@ impl ModuleSpec {
                 [],
                 match ty {
                     ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64 => [*ty],
+                    ValType::Ref(ty) if super::is_exn_ref(ty) => [ValType::Ref(*ty)],
                     _ => unreachable!(),
                 },
             ),
@@ -317,6 +367,42 @@ impl ModuleSpec {
                     ty: block_ty(&blockty),
                 }),
                 Operator::Return => WFOperator::Control(ControlInstruction::Return),
+                Operator::TryTable { try_table } => {
+                    let catches = try_table
+                        .catches
+                        .iter()
+                        .zip(&cfg.try_table_labels[&ip])
+                        .map(|(c, label)| {
+                            let (cfg_target, block_target, _) = branch_label(label);
+                            let (tag_index, with_ref) = match *c {
+                                wasmparser::Catch::One { tag, .. } => (Some(tag), false),
+                                wasmparser::Catch::OneRef { tag, .. } => (Some(tag), true),
+                                wasmparser::Catch::All { .. } => (None, false),
+                                wasmparser::Catch::AllRef { .. } => (None, true),
+                            };
+                            let payload = tag_index
+                                .map(|tag| spec.tag_type(tag).params().to_vec())
+                                .unwrap_or_default();
+                            super::operators::CatchClause {
+                                tag_id: tag_index.map(|tag| spec.tags[tag as usize].id),
+                                with_ref,
+                                payload,
+                                cfg_target,
+                                block_target,
+                            }
+                        })
+                        .collect();
+                    WFOperator::Control(ControlInstruction::TryTable {
+                        ty: block_ty(&try_table.ty),
+                        end_operator_index: cfg.block_ends[&ip],
+                        catches,
+                    })
+                }
+                Operator::Throw { tag_index } => WFOperator::Control(ControlInstruction::Throw {
+                    tag_id: spec.tags[tag_index as usize].id,
+                    tag_ty: spec.tag_type(tag_index).clone(),
+                }),
+                Operator::ThrowRef => WFOperator::Control(ControlInstruction::ThrowRef),
                 Operator::End => {
                     if ip == cfg.end_idx {
                         continue;
@@ -386,6 +472,7 @@ impl ModuleSpec {
         func_tyidxs.extend(Self::parse_func_tyidxs(module_binary)?);
 
         let types = Self::parse_types(module_binary)?;
+        let tags = Self::parse_tags(module_binary)?;
 
         let import_funcs = Self::parse_import_names(module_binary)?
             .into_iter()
@@ -410,6 +497,7 @@ impl ModuleSpec {
             func_table_sizes: Vec::new(),
             func_table_inits: Vec::new(),
             globals: Vec::new(),
+            tags,
             start_func: None,
         };
 
@@ -509,6 +597,7 @@ impl ModuleSpec {
                     }
                 }
                 Payload::ImportSection(_) => {}
+                Payload::TagSection(_) => { /* handled in scan 1 */ }
                 Payload::TableSection(tables) => {
                     for table in tables {
                         let table = table?;
@@ -532,6 +621,29 @@ impl ModuleSpec {
             }
         }
         Ok(spec)
+    }
+
+    pub(crate) fn tag_type(&self, tag_idx: u32) -> &wasmparser::FuncType {
+        &self.types[self.tags[tag_idx as usize].ty_idx as usize]
+    }
+
+    // Does this module use exception handling? If not, no call site pays for
+    // the pending-exception check.
+    pub(crate) fn uses_exceptions(&self) -> bool {
+        !self.tags.is_empty()
+    }
+
+    // Can an exnref leave the frame that captured it? Then a captured
+    // exception may still be referenced after that frame has unwound.
+    pub(crate) fn exnref_escapes(&self) -> bool {
+        // (block types may mention exnref, those stay within their frame)
+        let tag_tys = self.tags.iter().map(|tag| tag.ty_idx);
+        let mut func_and_tag_tys = self.func_tyidxs.iter().copied().chain(tag_tys);
+        func_and_tag_tys.any(|idx| {
+            let ty = &self.types[idx as usize];
+            let mut tys = ty.params().iter().chain(ty.results());
+            tys.any(|ty| matches!(ty, ValType::Ref(_)))
+        })
     }
 
     pub(crate) fn func_type(&self, func_idx: u32) -> &wasmparser::FuncType {

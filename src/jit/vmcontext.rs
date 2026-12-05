@@ -19,6 +19,19 @@ use super::signals::{TrapReason, raise_trap};
 // shootdowns of MADV_DONTNEED.
 const RELEASE_GROWTH_PAGES: u32 = 512;
 
+// Maximum number of parameters of an exception tag. LLVM's tags
+// (`__cpp_exception`, `__c_longjmp`) take a single pointer.
+pub(crate) const EXN_MAX_ARGS: usize = 4;
+// Frames kept of the backtrace of an exception (the innermost ones).
+pub(crate) const EXN_MAX_UNWOUND: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CapturedException {
+    pub tag: u32,
+    pub site: u64,
+    pub args: [u64; EXN_MAX_ARGS],
+}
+
 #[repr(C)]
 pub(crate) struct VMContext {
     pub heap: *mut u8,
@@ -29,7 +42,25 @@ pub(crate) struct VMContext {
     pub host_ptrs: *const usize,
     pub fuel: u64,
     pub stack_limit: usize,
+    // Exception in flight: 0 if none, else tag index + 1. Set by `throw`,
+    // checked after every call, cleared by the catch clause that takes it.
+    pub exn_pending: u32,
+    // The exnref the exception in flight was rethrown from (`throw_ref`), if
+    // it is still in the store: capturing it again yields the same exnref.
+    pub exn_ref: u32,
+    // Where the exception in flight was first thrown (`Location::as_u64`).
+    pub exn_site: u64,
+    // Payload of the exception in flight (one slot per tag parameter).
+    pub exn_args: [u64; EXN_MAX_ARGS],
+    // Number of frames in `exn_unwound`. `throw` starts over.
+    pub exn_unwound_len: u32,
     // ^^ Note: These fields are accessed by JITted code ^^
+    // The call sites that the exception in flight has unwound so far,
+    // innermost first: the backtrace of an uncaught exception.
+    pub exn_unwound: [u64; EXN_MAX_UNWOUND],
+    // Exceptions captured as exnref (catch_ref / catch_all_ref); an exnref is
+    // an index + 1 into this store. Wiped on every restore.
+    pub exn_store: Vec<CapturedException>,
     pub fuel_init: u64,
     pub heap_alloc: Box<dyn ResettableMapping>,
     pub heap_pages: u32,
@@ -190,6 +221,13 @@ impl VMContext {
             heap_pages_limit_module: module.initial_mem_pages_max.unwrap_or(u32::MAX),
             fuel: 0,
             stack_limit: 0,
+            exn_pending: 0,
+            exn_ref: 0,
+            exn_site: 0,
+            exn_args: [0; EXN_MAX_ARGS],
+            exn_unwound_len: 0,
+            exn_unwound: [0; EXN_MAX_UNWOUND],
+            exn_store: Vec::new(),
             fuel_init: u32::MAX as u64,
             heap_pages_snapshot: module.initial_mem_pages as u32,
             heap_alloc,
@@ -296,6 +334,28 @@ impl VMContext {
         self.tainted = false;
         self.random_get_seed = 0xdeadbeefdeadbeef;
         self.memfs.reset();
+        self.exn_reset();
+    }
+
+    /// Forget the exception in flight and all captured ones.
+    pub(crate) fn exn_reset(&mut self) {
+        self.exn_pending = 0;
+        self.exn_ref = 0;
+        self.exn_store.clear();
+    }
+
+    /// Backtrace of the exception in flight: where it was thrown, then the
+    /// call sites it has unwound. After a run that ended with
+    /// `AbortCode::UncaughtException` this is what to blame, the trap itself
+    /// only fires once the stack is gone.
+    pub(crate) fn exn_backtrace(&self) -> Option<Vec<crate::ir::Location>> {
+        (self.exn_pending != 0).then(|| {
+            let unwound = &self.exn_unwound[..self.exn_unwound_len as usize];
+            let mut trace = vec![self.exn_site];
+            // a `throw` that leaves its own frame unwinds that frame, too
+            trace.extend(unwound.iter().filter(|site| **site != self.exn_site));
+            trace.into_iter().map(crate::ir::Location::from_u64).collect()
+        })
     }
 
     /// Resets the instance

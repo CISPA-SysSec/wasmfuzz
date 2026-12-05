@@ -703,6 +703,168 @@ fn test_block_values() {
     }
 }
 
+// Exception handling (try_table / throw / throw_ref): exceptions crossing
+// frames, payloads, cleanup frames that capture and rethrow, catch clauses
+// that target a loop, tags that don't match. Results are checked in-guest.
+fn exceptions_module() -> TestModule {
+    TestModule::from_wat(
+        "exceptions",
+        r#"(module
+            (memory 1)
+            (tag $e (param i32))
+            (tag $f (param i32 i64))
+            (tag $g)
+            (global $cleanups (mut i32) (i32.const 0))
+            (func $check (param $got i32) (param $want i32)
+                (if (i32.ne (local.get $got) (local.get $want)) (then unreachable)))
+            (func (export "malloc") (param i32) (result i32) (i32.const 0))
+            (func $throw_e (param i32) (result i32) (throw $e (local.get 0)))
+            (func $maybe (param $n i32) (param $v i32) (result i32)
+                (if (i32.eq (local.get $n) (i32.const 1))
+                    (then (drop (call $throw_e (local.get $v)))))
+                (if (i32.eq (local.get $n) (i32.const 2))
+                    (then (throw $f (local.get $v) (i64.const 7))))
+                (if (i32.eq (local.get $n) (i32.const 3)) (then (throw $g)))
+                (i32.add (local.get $v) (i32.const 1)))
+            ;; a frame with a cleanup: capture, count, rethrow
+            (func $cleanup (param $n i32) (param $v i32) (result i32)
+                (local $x exnref)
+                (block $c (result exnref)
+                    (try_table (catch_all_ref $c)
+                        (return (call $maybe (local.get $n) (local.get $v))))
+                    (unreachable))
+                (local.set $x)
+                (global.set $cleanups (i32.add (global.get $cleanups) (i32.const 1)))
+                (throw_ref (local.get $x)))
+            ;; two nested cleanups: the inner rethrow stays within the frame
+            (func $cleanup2 (param $n i32) (param $v i32) (result i32)
+                (local $x exnref)
+                (block $outer (result exnref)
+                    (try_table (catch_all_ref $outer)
+                        (block $inner (result exnref)
+                            (try_table (catch_all_ref $inner)
+                                (return (call $cleanup (local.get $n) (local.get $v))))
+                            (unreachable))
+                        (local.set $x)
+                        (throw_ref (local.get $x)))
+                    (unreachable))
+                (local.set $x)
+                (throw_ref (local.get $x)))
+            (func $run (param $n i32) (result i32)
+                (block $all
+                    (block $hf (result i32 i64)
+                        (block $he (result i32)
+                            (try_table (catch $e $he) (catch $f $hf) (catch_all $all)
+                                (return (call $cleanup (local.get $n) (i32.const 5))))
+                            (unreachable))
+                        (return (i32.add (i32.const 100))))
+                    (i32.wrap_i64) (i32.add) (return (i32.add (i32.const 200))))
+                (i32.const 300))
+            (func (export "LLVMFuzzerTestOneInput") (param $ptr i32) (param $len i32)
+                (local $i i32) (local $x exnref)
+                ;; sessions without snapshots keep globals across runs
+                (global.set $cleanups (i32.const 0))
+                (if (i32.eq (local.get $len) (i32.const 0)) (then
+                    (call $check (call $run (i32.const 0)) (i32.const 6))
+                    (call $check (global.get $cleanups) (i32.const 0))))
+                (if (i32.eq (local.get $len) (i32.const 1)) (then
+                    (call $check (call $run (i32.const 1)) (i32.const 105))
+                    (call $check (global.get $cleanups) (i32.const 1))))
+                (if (i32.eq (local.get $len) (i32.const 2)) (then
+                    (call $check (call $run (i32.const 2)) (i32.const 212))))
+                (if (i32.eq (local.get $len) (i32.const 3)) (then
+                    (call $check (call $run (i32.const 3)) (i32.const 300))
+                    ;; a second exception after the first one was handled
+                    (call $check (call $run (i32.const 1)) (i32.const 105))
+                    (call $check (global.get $cleanups) (i32.const 2))))
+                ;; nothing catches this one
+                (if (i32.eq (local.get $len) (i32.const 4)) (then
+                    (drop (call $cleanup (i32.const 1) (i32.const 1)))))
+                ;; catch clause that branches back to a loop header
+                (if (i32.eq (local.get $len) (i32.const 5)) (then
+                    (loop $again
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (try_table (catch_all $again)
+                            (if (i32.lt_u (local.get $i) (i32.const 3)) (then (throw $g)))))
+                    (call $check (local.get $i) (i32.const 3))))
+                ;; the inner try_table doesn't handle $e, the outer one does
+                (if (i32.eq (local.get $len) (i32.const 6)) (then
+                    (call $check
+                        (block $o (result i32)
+                            (try_table (catch $e $o)
+                                (block $in
+                                    (try_table (catch $g $in)
+                                        (throw $e (i32.const 9)))
+                                    (unreachable))
+                                (unreachable))
+                            (unreachable))
+                        (i32.const 9))))
+                (if (i32.eq (local.get $len) (i32.const 7)) (then
+                    (throw_ref (local.get $x))))
+                ;; rethrown exceptions are freed: this would overflow the store
+                (if (i32.eq (local.get $len) (i32.const 8)) (then
+                    (loop $next
+                        (block $h (result i32)
+                            (try_table (catch $e $h)
+                                (drop (call $cleanup2 (i32.const 1) (local.get $i))))
+                            (unreachable))
+                        (call $check (local.get $i))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $next (i32.lt_u (local.get $i) (i32.const 1200000)))))))
+        )"#,
+    )
+}
+
+#[test]
+fn test_exceptions() {
+    use crate::jit::{FeedbackOptions, TracingOptions};
+    let test_module = exceptions_module();
+    let mod_spec = Arc::new(ModuleSpec::parse("test.wasm", &test_module.module).unwrap());
+    for feedback in [
+        FeedbackOptions::nothing(),
+        FeedbackOptions::all_instrumentation(),
+    ] {
+        let mut stats = Stats::default();
+        let mut sess = JitFuzzingSession::builder(mod_spec.clone())
+            .feedback(feedback)
+            .tracing(TracingOptions {
+                concolic: true,
+                ..Default::default()
+            })
+            .build();
+        sess.initialize(&mut stats);
+        for len in 0..9 {
+            let input = vec![0u8; len];
+            let expected = match len {
+                4 => Some(TrapKind::Abort(AbortCode::UncaughtException)),
+                7 => Some(TrapKind::Abort(AbortCode::NullExceptionReference)),
+                _ => None,
+            };
+            assert_eq!(sess.run(&input, &mut stats).trap_kind, expected, "len={len}");
+            if len == 4 {
+                // blamed on the throw, not on the frames that passed it on
+                let site = sess
+                    .describe_uncaught_exception(
+                        expected.as_ref().unwrap(),
+                        crate::jit::CompilationKind::Reusable,
+                    )
+                    .unwrap();
+                let frames = site.split(" < ").collect::<Vec<_>>();
+                assert_eq!(frames.len(), 4, "{site}");
+                for (frame, func) in frames.iter().zip(["throw_e+", "maybe+", "cleanup+"]) {
+                    assert!(frame.contains(func), "{site}");
+                }
+            }
+            if expected.is_none() {
+                sess.run_tracing_fresh(&input, &mut stats)
+                    .expect("tracing run should not trap");
+            }
+        }
+        // an exception left in flight by a trapped run is gone afterwards
+        assert_eq!(sess.run(&[], &mut stats).trap_kind, None);
+    }
+}
+
 // Both arms of every `if` (with and without else) are distinct edges, and
 // every edge the CFG reports is reachable.
 #[test]
