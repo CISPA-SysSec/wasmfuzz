@@ -215,6 +215,10 @@ impl Worker {
                         break;
                     }
                     interesting_inputs += matches!(res, Ok(InputVerdict::Interesting)) as usize;
+                    if worker.schedule.is_setup_timeout() {
+                        eprintln!("[WARN] timeout while running orc's inputs");
+                        break;
+                    }
                 }
                 if discarded_input_size > 0 {
                     eprintln!("discarded {discarded_input_size} inputs due to size limit");
