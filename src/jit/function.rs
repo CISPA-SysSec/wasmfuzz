@@ -369,11 +369,15 @@ impl<'a, 's> FuncTranslator<'a, 's> {
 
     // adjust_* modifies the stack without requiring a usable codegen context
     pub(crate) fn adjust_pop_push(&mut self, pop: &[Type], push: &[Type]) {
-        assert!(self.stack.len() >= pop.len());
-        for (a, b) in pop.iter().zip(&self.stack[self.stack.len() - pop.len()..]) {
+        // Only used in dead code, where the operand stack is polymorphic:
+        // operands that the current frame doesn't have are made up.
+        let frame_base = self.stack_control_depths.last().copied().unwrap_or(0);
+        let have = (self.stack.len() - frame_base).min(pop.len());
+        let pop = &pop[pop.len() - have..];
+        for (a, b) in pop.iter().zip(&self.stack[self.stack.len() - have..]) {
             assert_eq!(*a, b.ty());
         }
-        self.stack.truncate(self.stack.len() - pop.len());
+        self.stack.truncate(self.stack.len() - have);
         for ty in push {
             self.stack.push(StackEntry::Undefined(*ty));
         }
