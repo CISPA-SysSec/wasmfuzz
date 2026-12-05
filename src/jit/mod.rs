@@ -692,6 +692,33 @@ pub(crate) struct TrackingOptions {
     // - specific input byte contributions?
 }
 
+// Flight recorder: on a crash outside the fuzzing loop, the execution history since the last
+// reset goes to /tmp/wasmfuzz-flight-recorder/<pid>/. Each dump replaces the process's previous
+// one and keeps the newest FLIGHT_RECORDER_MAX_INPUTS inputs, so a process leaves at most one
+// bounded dump behind (the shared flat directory grew to millions of files on cluster nodes).
+const FLIGHT_RECORDER_MAX_INPUTS: usize = 100_000;
+
+fn flight_recorder_dir() -> std::path::PathBuf {
+    std::path::Path::new("/tmp/wasmfuzz-flight-recorder").join(std::process::id().to_string())
+}
+
+pub(crate) fn write_flight_recorder(
+    dir: &std::path::Path,
+    last: &[u8],
+    history: &[Vec<u8>],
+    max_inputs: usize,
+) {
+    let _ = std::fs::remove_dir_all(dir);
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("last.bin"), last);
+    let skip = history.len().saturating_sub(max_inputs);
+    for (i, el) in history.iter().enumerate().skip(skip) {
+        let _ = std::fs::write(dir.join(format!("input_{i:06}.bin")), el);
+    }
+}
+
 pub(crate) struct JitStage {
     kind: CompilationKind,
     pub(crate) instance: Option<ModuleInstance>,
@@ -1198,18 +1225,18 @@ impl JitFuzzingSession {
         };
 
         if !fuzzing && res.is_crash() {
+            let dir = flight_recorder_dir();
             println!(
-                "[!!] vanilla reusable stage died with {}, saving execution history before going down...",
-                res.trap_kind.as_ref().unwrap().display(&self.spec)
+                "[!!] vanilla reusable stage died with {}, saving execution history to {} before going down...",
+                res.trap_kind.as_ref().unwrap().display(&self.spec),
+                dir.display()
             );
-            let _ = std::fs::create_dir("/tmp/wasmfuzz-flight-recorder/");
-            let _ = std::fs::write("/tmp/wasmfuzz-flight-recorder/last.bin", inp);
-            for (i, el) in self.reusable_exec_history.iter().enumerate() {
-                let _ = std::fs::write(
-                    format!("/tmp/wasmfuzz-flight-recorder/input_{i:06}.bin"),
-                    el,
-                );
-            }
+            write_flight_recorder(
+                &dir,
+                inp,
+                &self.reusable_exec_history,
+                FLIGHT_RECORDER_MAX_INPUTS,
+            );
         }
         res
     }

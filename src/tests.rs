@@ -1353,3 +1353,27 @@ fn test_run_input_batch_names_out_of_fuel_testcase() {
     assert!(stops[0].contains("OutOfFuel"), "{out}");
     assert!(stops[0].ends_with(&format!("(testcase {:?})", inputs[1])), "{out}");
 }
+
+// A flight-recorder dump replaces the previous one of the process and keeps only the newest
+// inputs, so repeated crashes cannot pile up files.
+#[test]
+fn test_flight_recorder_dump_is_bounded() {
+    use crate::jit::write_flight_recorder;
+    let dir = std::env::temp_dir().join(format!("wasmfuzz-test-flight-{}", std::process::id()));
+    let names = |dir: &std::path::Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let history: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i]).collect();
+    write_flight_recorder(&dir, b"x", &history, 2);
+    assert_eq!(names(&dir), ["input_000003.bin", "input_000004.bin", "last.bin"]);
+    assert_eq!(std::fs::read(dir.join("input_000004.bin")).unwrap(), [4]);
+    write_flight_recorder(&dir, b"y", &history[..1], 2);
+    assert_eq!(names(&dir), ["input_000000.bin", "last.bin"]);
+    assert_eq!(std::fs::read(dir.join("last.bin")).unwrap(), b"y");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
