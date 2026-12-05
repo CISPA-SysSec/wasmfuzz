@@ -290,6 +290,24 @@ impl Tally {
         }
     }
 
+    fn expect_exception(&mut self, outcome: Outcome, at: &str, name: &str) {
+        match outcome {
+            Outcome::Trapped(TrapKind::Abort(AbortCode::UncaughtException)) => self.pass += 1,
+            Outcome::Unsupported | Outcome::Trapped(TrapKind::Abort(AbortCode::Unimplemented)) => {
+                self.skip += 1
+            }
+            Outcome::Trapped(trap) => self.failures.push(format!(
+                "{at}: invoke {name:?} expected an exception but trapped: {trap:?}"
+            )),
+            Outcome::Returned(vals) => self.failures.push(format!(
+                "{at}: invoke {name:?} expected an exception but returned {vals:?}"
+            )),
+            Outcome::Panicked => self
+                .failures
+                .push(format!("{at}: invoke {name:?} panicked in engine")),
+        }
+    }
+
     fn check_results(&mut self, expected: &[WastRet], got: &[Val], at: &str) {
         if expected.len() != got.len() {
             self.failures.push(format!(
@@ -487,6 +505,13 @@ fn run_file(path: &Path, file: &str, adapters: &mut AdapterJit, tally: &mut Tall
                 let outcome = run_invoke(instance.as_mut(), adapters, &invoke);
                 tally.expect_trap(outcome, &at, invoke.name, message);
             }
+            WastDirective::AssertException {
+                exec: WastExecute::Invoke(invoke),
+                ..
+            } => {
+                let outcome = run_invoke(instance.as_mut(), adapters, &invoke);
+                tally.expect_exception(outcome, &at, invoke.name);
+            }
             _ => tally.skip += 1,
         }
     }
@@ -509,6 +534,10 @@ fn spec_testsuite() {
         .filter(|p| p.extension().is_some_and(|e| e == "wast"))
         .collect();
     files.sort();
+    // WASM_TESTSUITE_FILTER=try_table runs only the files with that in their name
+    if let Ok(filter) = std::env::var("WASM_TESTSUITE_FILTER") {
+        files.retain(|p| p.file_name().unwrap().to_string_lossy().contains(&filter));
+    }
 
     let mut adapters = AdapterJit::new();
     let mut tally = Tally::default();
@@ -517,7 +546,13 @@ fn spec_testsuite() {
 
     // we expect lots of panics from unsupported features
     let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // (WASM_TESTSUITE_PANICS=1 shows them)
+    let show_panics = std::env::var_os("WASM_TESTSUITE_PANICS").is_some();
+    std::panic::set_hook(Box::new(move |info| {
+        if show_panics {
+            eprintln!("{info}");
+        }
+    }));
     for path in &files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let (pass, failures, skip) = (tally.pass, tally.failures.len(), tally.skip);
@@ -547,6 +582,12 @@ fn spec_testsuite() {
             .map(|r| format!("  [xfail: {r}]"))
             .unwrap_or_default();
         println!("  {name:<28} {pass:>5}/{fail:>4}/{skip:>5}{tag}");
+    }
+
+    println!("\nexception handling (pass/fail/skip):");
+    let eh = ["tag.wast", "throw.wast", "throw_ref.wast", "try_table.wast"];
+    for (name, pass, fail, skip) in per_file.iter().filter(|f| eh.contains(&f.0.as_str())) {
+        println!("  {name:<28} {pass:>5}/{fail:>4}/{skip:>5}");
     }
 
     if !tally.failures.is_empty() {
