@@ -1315,3 +1315,41 @@ fn test_loop_header_hit_counts() {
     loops_run(&mut sess, 4, 33, 0);
     assert_eq!(hits(&sess, 5, 1), 33);
 }
+
+// `run-input` goes on after an OutOfFuel, so the verdict line has to name its testcase: a caller
+// that took the last `Testcase:` line of the batch blamed the wrong input.
+#[test]
+fn test_run_input_batch_names_out_of_fuel_testcase() {
+    let module = TestModule::loops();
+    let mod_spec = Arc::new(ModuleSpec::parse("test.wasm", &module.module).unwrap());
+    let mut sess = JitFuzzingSession::builder(mod_spec)
+        .feedback(crate::jit::FeedbackOptions::nothing())
+        .instruction_limit(Some(1_000_000))
+        .build();
+    let dir =
+        std::env::temp_dir().join(format!("wasmfuzz-test-run-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let inputs: Vec<std::path::PathBuf> = [
+        ("a-count", [1u8, 5, 0, 0]),
+        ("b-spin", [0, 0, 0, 0]),
+        ("c-count", [1, 5, 0, 0]),
+    ]
+    .iter()
+    .map(|(name, data)| {
+        let path = dir.join(name);
+        std::fs::write(&path, data).unwrap();
+        path
+    })
+    .collect();
+    let mut out = Vec::new();
+    let mut stats = Stats::default();
+    crate::cli::run_input_batch(&mut sess, &inputs, 1024, false, &mut stats, &mut out);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.iter().filter(|l| l.starts_with("Testcase: ")).count(), 3, "{out}");
+    let stops: Vec<&&str> = lines.iter().filter(|l| l.contains("stopped with")).collect();
+    assert_eq!(stops.len(), 1, "{out}");
+    assert!(stops[0].contains("OutOfFuel"), "{out}");
+    assert!(stops[0].ends_with(&format!("(testcase {:?})", inputs[1])), "{out}");
+}

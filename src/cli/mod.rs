@@ -294,6 +294,59 @@ fn gather_inputs_paths(dir: &Option<PathBuf>, inputs_paths: &[String], sort: boo
     inputs_paths
 }
 
+/// `run-input`: run `inputs` in order on one session. Stops at the first crash; other stops
+/// (OutOfFuel, memory limit, exit) are reported and the batch goes on. Each verdict line names
+/// its testcase, so callers need not attribute it by line order.
+pub(crate) fn run_input_batch(
+    sess: &mut JitFuzzingSession,
+    inputs: &[PathBuf],
+    size_limit: usize,
+    print_stdout: bool,
+    stats: &mut Stats,
+    out: &mut impl Write,
+) {
+    for input in inputs {
+        writeln!(out, "Testcase: {input:?}").unwrap();
+        let testcase = std::fs::read(input).expect("couldn't read input");
+        let size = testcase.len();
+        if size > size_limit {
+            writeln!(
+                out,
+                "Testcase: {input:?}: skipped due to size limit ({size} > {size_limit})"
+            )
+            .unwrap();
+            continue;
+        }
+        let res = sess.run_tracing(&testcase, stats).err().clone();
+
+        if print_stdout {
+            let stdout = &sess.tracing_context().stdout;
+            for line in stdout.lines() {
+                if let Ok(line) = line {
+                    eprintln!("[STDOUT] {}", line);
+                } else {
+                    let data = String::from_utf8_lossy(stdout);
+                    eprintln!("[STDOUT:invalid utf-8] {data:?}");
+                    break;
+                }
+            }
+        }
+
+        if let Some(trap_kind) = res {
+            if trap_kind.is_crash() {
+                writeln!(
+                    out,
+                    "execution trapped with {trap_kind:?} which indicates that the target crashed (testcase {input:?})"
+                )
+                .unwrap();
+                break;
+            } else {
+                writeln!(out, "execution stopped with {trap_kind:?} (testcase {input:?})").unwrap();
+            }
+        }
+    }
+}
+
 pub(crate) fn main() {
     let opts: Opts = Opts::parse();
 
@@ -333,42 +386,14 @@ pub(crate) fn main() {
             let size_limit = input_size_limit.unwrap_or(crate::TEST_CASE_SIZE_LIMIT);
             assert!(size_limit <= crate::TEST_CASE_SIZE_LIMIT);
 
-            for input in inputs {
-                println!("Testcase: {input:?}");
-                let testcase = std::fs::read(&input).expect("couldn't read input");
-                let size = testcase.len();
-                if size > size_limit {
-                    println!(
-                        "Testcase: {input:?}: skipped due to size limit ({size} > {size_limit})"
-                    );
-                    continue;
-                }
-                let res = sess.run_tracing(&testcase, &mut stats).err().clone();
-
-                if *print_stdout {
-                    let stdout = &sess.tracing_context().stdout;
-                    for line in stdout.lines() {
-                        if let Ok(line) = line {
-                            eprintln!("[STDOUT] {}", line);
-                        } else {
-                            let data = String::from_utf8_lossy(stdout);
-                            eprintln!("[STDOUT:invalid utf-8] {data:?}");
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(trap_kind) = res {
-                    if trap_kind.is_crash() {
-                        println!(
-                            "execution trapped with {trap_kind:?} which indicates that the target crashed"
-                        );
-                        break;
-                    } else {
-                        println!("execution stopped with {trap_kind:?} ");
-                    }
-                }
-            }
+            run_input_batch(
+                &mut sess,
+                &inputs,
+                size_limit,
+                *print_stdout,
+                &mut stats,
+                &mut std::io::stdout(),
+            );
         }
         Subcommand::BenchInput {
             program,
